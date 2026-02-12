@@ -1,0 +1,13 @@
+[project]
+name = "jacquard-knitting-charts"
+version = "0.1.0"
+description = "Digitize Jacquard knitting charts"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.4.2",
+    "opencv-python-headless>=4.13.0.92",
+    "pillow>=12.1.1",
+    "pymupdf>=1.27.1",
+    "scipy>=1.17.0",
+]
