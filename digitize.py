@@ -112,6 +112,26 @@ def _find_and_regularize(proj: np.ndarray, height_thresh: float) -> np.ndarray:
                     regular.append(interp)
             regular.append(p)
 
+    # Extrapolate: extend grid backwards/forwards if there's signal at those
+    # positions (catches edge grid lines that are too weak to be detected as peaks).
+    # Clamp to image bounds — if the candidate is just barely outside, the grid
+    # line is likely right at the crop edge.
+    low_thresh = 0.05
+    while True:
+        candidate = int(round(regular[0] - med))
+        candidate = max(candidate, 0)
+        if candidate < regular[0] - med / 2 and proj[candidate] > low_thresh:
+            regular.insert(0, candidate)
+        else:
+            break
+    while True:
+        candidate = int(round(regular[-1] + med))
+        candidate = min(candidate, len(proj) - 1)
+        if candidate > regular[-1] + med / 2 and proj[candidate] > low_thresh:
+            regular.append(candidate)
+        else:
+            break
+
     return np.array(regular)
 
 
@@ -126,14 +146,22 @@ def detect_grid_lines(crop: np.ndarray, is_sleeve: bool = False) -> tuple[np.nda
     h_proj = _projection(gray, axis=1)
     h_lines = _find_and_regularize(h_proj, height_thresh=0.3)
 
+    # Restrict vertical projection to rows within the detected horizontal grid,
+    # so that text/titles above or below the chart don't pollute the projection.
+    if len(h_lines) >= 2:
+        grid_row_slice = slice(int(h_lines[0]), int(h_lines[-1]) + 1)
+    else:
+        grid_row_slice = slice(None)
+
     # Vertical lines
     if is_sleeve:
         # Find the widest band of rows (by horizontal extent of colored content)
         hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
         colored_mask = ((hsv[:, :, 1] > 40) | (hsv[:, :, 2] < 180)).astype(np.uint8)
-        row_widths = np.zeros(gray.shape[0])
-        for r in range(gray.shape[0]):
-            cols = np.where(colored_mask[r] > 0)[0]
+        grid_colored = colored_mask[grid_row_slice, :]
+        row_widths = np.zeros(grid_colored.shape[0])
+        for r in range(grid_colored.shape[0]):
+            cols = np.where(grid_colored[r] > 0)[0]
             if len(cols) > 0:
                 row_widths[r] = cols[-1] - cols[0]
 
@@ -141,14 +169,16 @@ def detect_grid_lines(crop: np.ndarray, is_sleeve: bool = False) -> tuple[np.nda
         threshold = np.percentile(row_widths[row_widths > 0], 70) if np.any(row_widths > 0) else 0
         wide_rows = np.where(row_widths >= threshold)[0]
         if len(wide_rows) > 0:
-            row_slice = slice(wide_rows[0], wide_rows[-1] + 1)
+            # Offset back to full-crop coordinates
+            offset = int(h_lines[0]) if len(h_lines) >= 2 else 0
+            row_slice = slice(wide_rows[0] + offset, wide_rows[-1] + offset + 1)
         else:
-            row_slice = slice(None)
+            row_slice = grid_row_slice
 
         v_proj = _projection(gray, axis=0, row_slice=row_slice)
         v_lines = _find_and_regularize(v_proj, height_thresh=0.15)
     else:
-        v_proj = _projection(gray, axis=0)
+        v_proj = _projection(gray, axis=0, row_slice=grid_row_slice)
         v_lines = _find_and_regularize(v_proj, height_thresh=0.3)
 
     return h_lines, v_lines
@@ -230,6 +260,47 @@ def export_csv(matrix: np.ndarray, path: str | Path) -> None:
     np.savetxt(path, flipped, fmt="%d", delimiter=",")
 
 
+def export_counts_csv(matrix: np.ndarray, path: str | Path) -> None:
+    """Convert matrix to run-length counts and write as CSV.
+
+    For each row (flipped, so row 0 = cast-on edge), strip leading/trailing 0s
+    (outside silhouette), then encode as alternating counts starting with
+    dark gray (1), then orange (2), then dark gray, etc.
+    If the row starts with orange, the first count is 0.
+    Interior 0s (holes, e.g. collar) produce "NA", then counting restarts from
+    dark gray (1).
+    """
+    flipped = matrix[::-1, :]
+    with open(path, "w") as f:
+        for r in range(flipped.shape[0]):
+            row = flipped[r]
+            nz = np.nonzero(row)[0]
+            if len(nz) == 0:
+                f.write("\n")
+                continue
+            interior = row[nz[0]:nz[-1] + 1]
+            # Run-length encode with NA for interior holes
+            tokens: list[str] = []
+            current_val = 1  # always start with dark gray
+            i = 0
+            while i < len(interior):
+                if interior[i] == 0:
+                    # Interior hole — skip all consecutive 0s, emit NA,
+                    # restart alternation from dark gray
+                    while i < len(interior) and interior[i] == 0:
+                        i += 1
+                    tokens.append("NA")
+                    current_val = 1
+                else:
+                    run = 0
+                    while i < len(interior) and interior[i] == current_val:
+                        run += 1
+                        i += 1
+                    tokens.append(str(run))
+                    current_val = 3 - current_val  # toggle 1 ↔ 2
+            f.write(",".join(tokens) + "\n")
+
+
 # ---------------------------------------------------------------------------
 # Step 6 — Summary
 # ---------------------------------------------------------------------------
@@ -249,28 +320,218 @@ def print_summary(name: str, matrix: np.ndarray) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Sanity checks
+# ---------------------------------------------------------------------------
+
+def check_no_interior_holes(name: str, matrix: np.ndarray, allow_collar: bool = False) -> bool:
+    """Check that no 0-cell sits inside the non-zero region of a row.
+
+    For each row, the non-zero cells should form a contiguous block (no gaps).
+    If allow_collar is True (for DOS), we allow a central gap in the top rows
+    (the neckline opening).
+
+    Returns True if the check passes.
+    """
+    ok = True
+    n_rows, n_cols = matrix.shape
+    for r in range(n_rows):
+        row = matrix[r]
+        nz = np.nonzero(row)[0]
+        if len(nz) == 0:
+            continue
+        left, right = nz[0], nz[-1]
+        interior_zeros = np.where(row[left:right + 1] == 0)[0]
+        if len(interior_zeros) > 0:
+            if allow_collar:
+                # Allow a gap only in the top portion of the chart (top ~15%)
+                # and only if it's roughly centered.
+                # Matrix row 0 = top of image = neckline area.
+                if r < n_rows * 0.15:
+                    # Check gap is roughly centered
+                    gap_positions = interior_zeros + left
+                    gap_center = (gap_positions[0] + gap_positions[-1]) / 2
+                    row_center = (left + right) / 2
+                    if abs(gap_center - row_center) < n_cols * 0.15:
+                        continue
+            print(f"  HOLE in {name} matrix row {r} (from top): "
+                  f"{len(interior_zeros)} interior zero(s) at cols "
+                  f"{(interior_zeros + left).tolist()[:5]}{'...' if len(interior_zeros) > 5 else ''}")
+            ok = False
+    if ok:
+        print(f"  [OK] {name}: no interior holes")
+    return ok
+
+
+def check_vertical_symmetry(name: str, matrix: np.ndarray) -> bool:
+    """Check that the non-zero silhouette is symmetric about the vertical axis.
+
+    For each row, the number of leading zeros should equal the number of trailing
+    zeros (tolerance: <=1 difference).
+
+    Returns True if the check passes.
+    """
+    ok = True
+    n_rows, n_cols = matrix.shape
+    for r in range(n_rows):
+        row = matrix[r]
+        nz = np.nonzero(row)[0]
+        if len(nz) == 0:
+            continue
+        left_zeros = nz[0]
+        right_zeros = n_cols - 1 - nz[-1]
+        diff = abs(left_zeros - right_zeros)
+        if diff > 1:
+            print(f"  ASYMMETRY in {name} row {r} (image row {n_rows-1-r}): "
+                  f"left_zeros={left_zeros} right_zeros={right_zeros} diff={diff}")
+            ok = False
+    if ok:
+        print(f"  [OK] {name}: silhouette is vertically symmetric")
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# Counts round-trip reconstruction
+# ---------------------------------------------------------------------------
+
+def _reconstruct_from_counts(counts_path: Path, original: np.ndarray) -> np.ndarray:
+    """Reconstruct a matrix from a counts CSV, using the original for silhouette.
+
+    The silhouette (leading/trailing zeros, NA gap widths) comes from the
+    original matrix. The color values (1 vs 2) come purely from the counts.
+    This verifies the counts encode the color sequence correctly.
+    """
+    # The counts CSV is flipped (row 0 = bottom), same as the matrix CSV.
+    # The original matrix is in image order (row 0 = top). We need to flip
+    # to align with the counts file.
+    flipped = original[::-1, :]
+    n_rows, n_cols = flipped.shape
+    recon_flipped = np.zeros_like(flipped)
+
+    with open(counts_path) as f:
+        lines = f.readlines()
+
+    for r in range(n_rows):
+        row = flipped[r]
+        nz = np.nonzero(row)[0]
+        if len(nz) == 0:
+            continue
+
+        tokens = lines[r].strip().split(",") if r < len(lines) and lines[r].strip() else []
+        if not tokens:
+            continue
+
+        # Find non-zero segments in original row (split by interior 0-gaps)
+        interior = row[nz[0]:nz[-1] + 1]
+        segments = []  # list of (start_offset, length) within interior
+        seg_start = None
+        for i, v in enumerate(interior):
+            if v != 0 and seg_start is None:
+                seg_start = i
+            elif v == 0 and seg_start is not None:
+                segments.append((seg_start, i - seg_start))
+                seg_start = None
+        if seg_start is not None:
+            segments.append((seg_start, len(interior) - seg_start))
+
+        # Split tokens by "NA" to get count sequences per segment
+        count_groups: list[list[int]] = []
+        current: list[int] = []
+        for tok in tokens:
+            tok = tok.strip()
+            if tok == "NA":
+                count_groups.append(current)
+                current = []
+            else:
+                current.append(int(tok))
+        count_groups.append(current)
+
+        # Decode each segment from its count group
+        for seg_idx, (seg_offset, seg_len) in enumerate(segments):
+            if seg_idx >= len(count_groups):
+                break
+            counts = count_groups[seg_idx]
+            pos = 0
+            color = 1  # start with dark gray
+            for c in counts:
+                for _ in range(c):
+                    if pos < seg_len:
+                        recon_flipped[r, nz[0] + seg_offset + pos] = color
+                    pos += 1
+                color = 3 - color  # toggle 1 ↔ 2
+
+    # Flip back to image order
+    return recon_flipped[::-1, :]
+
+
+# ---------------------------------------------------------------------------
+# Output images (always generated)
+# ---------------------------------------------------------------------------
+
+CELL_COLORS = {0: (255, 255, 255), 1: (80, 80, 80), 2: (220, 120, 50)}
+
+
+def _render_reprod(matrix: np.ndarray, h_lines_adj: np.ndarray,
+                   v_lines_adj: np.ndarray) -> np.ndarray:
+    """Render a reproduction image at original cell sizes with grid overlay."""
+    total_h = int(h_lines_adj[-1] - h_lines_adj[0])
+    total_w = int(v_lines_adj[-1] - v_lines_adj[0])
+    reprod = np.full((total_h, total_w, 3), 255, dtype=np.uint8)
+    n_rows, n_cols = matrix.shape
+    for r in range(n_rows):
+        ry0 = int(h_lines_adj[r])
+        ry1 = int(h_lines_adj[r + 1])
+        for c in range(n_cols):
+            rx0 = int(v_lines_adj[c])
+            rx1 = int(v_lines_adj[c + 1])
+            reprod[ry0:ry1, rx0:rx1] = CELL_COLORS[matrix[r, c]]
+    # Overlay grid in black
+    for y in h_lines_adj:
+        y_int = int(y)
+        if 0 <= y_int < total_h:
+            reprod[y_int, :] = (0, 0, 0)
+    for x in v_lines_adj:
+        x_int = int(x)
+        if 0 <= x_int < total_w:
+            reprod[:, x_int] = (0, 0, 0)
+    return reprod
+
+
+def _save_outputs(output_dir: Path, prefix_name: str, img: np.ndarray,
+                  matrix: np.ndarray, h_lines_adj: np.ndarray,
+                  v_lines_adj: np.ndarray) -> None:
+    """Save page image and reproduction image to output directory."""
+    from PIL import Image
+
+    output_dir.mkdir(exist_ok=True)
+    prefix = output_dir / prefix_name
+
+    Image.fromarray(img).save(f"{prefix}_page.png")
+    reprod = _render_reprod(matrix, h_lines_adj, v_lines_adj)
+    Image.fromarray(reprod).save(f"{prefix}_reprod.png")
+
+
+# ---------------------------------------------------------------------------
 # Debug helpers
 # ---------------------------------------------------------------------------
 
-def _save_debug_page(debug_dir: Path, name: str, img: np.ndarray, bbox: tuple,
+def _save_debug_page(debug_dir: Path, prefix_name: str, name: str,
+                     img: np.ndarray, bbox: tuple,
                      crop: np.ndarray, h_lines: np.ndarray, v_lines: np.ndarray,
-                     matrix: np.ndarray) -> None:
+                     h_lines_adj: np.ndarray, v_lines_adj: np.ndarray,
+                     matrix: np.ndarray, counts_path: Path) -> None:
     """Save debug images for a single chart page."""
-    from PIL import Image, ImageDraw
+    from PIL import Image
 
     debug_dir.mkdir(exist_ok=True)
-    prefix = debug_dir / name.lower().replace(" ", "_").replace("-", "_")
+    prefix = debug_dir / prefix_name
 
-    # 1. Full rendered page
-    Image.fromarray(img).save(f"{prefix}_page.png")
-
-    # 2. Bounding box overlay
+    # 1. Bounding box overlay
     overlay = img.copy()
     x0, y0, x1, y1 = bbox
     cv2.rectangle(overlay, (x0, y0), (x1, y1), (255, 0, 0), 3)
     Image.fromarray(overlay).save(f"{prefix}_bbox.png")
 
-    # 3. Grid overlay on crop
+    # 2. Grid overlay on crop
     grid_img = crop.copy()
     for y in h_lines:
         cv2.line(grid_img, (0, int(y)), (grid_img.shape[1], int(y)), (0, 255, 0), 1)
@@ -278,16 +539,26 @@ def _save_debug_page(debug_dir: Path, name: str, img: np.ndarray, bbox: tuple,
         cv2.line(grid_img, (int(x), 0), (int(x), grid_img.shape[0]), (0, 255, 0), 1)
     Image.fromarray(grid_img).save(f"{prefix}_grid.png")
 
-    # 4. Classified color map
+    # 3. Classified color map
     colormap = np.full((matrix.shape[0], matrix.shape[1], 3), 255, dtype=np.uint8)
-    colormap[matrix == 1] = [80, 80, 80]      # gray
-    colormap[matrix == 2] = [220, 120, 50]     # orange
-    # Scale up for visibility
+    colormap[matrix == 1] = [80, 80, 80]
+    colormap[matrix == 2] = [220, 120, 50]
     scale = 4
     big = np.repeat(np.repeat(colormap, scale, axis=0), scale, axis=1)
     Image.fromarray(big).save(f"{prefix}_classified.png")
 
-    # 5. Projection plots (save as simple text visualization via matplotlib if available)
+    # 4. Counts round-trip verification
+    if counts_path.exists():
+        recon = _reconstruct_from_counts(counts_path, matrix)
+        if np.array_equal(recon, matrix):
+            print(f"  [OK] {name}: counts round-trip matches original")
+        else:
+            diff_count = int((recon != matrix).sum())
+            print(f"  MISMATCH in {name}: counts round-trip differs in {diff_count} cells")
+        counts_reprod = _render_reprod(recon, h_lines_adj, v_lines_adj)
+        Image.fromarray(counts_reprod).save(f"{prefix}_counts_reprod.png")
+
+    # 5. Projection plots
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -323,11 +594,13 @@ def main():
     parser.add_argument("--pdf", type=Path, default=PDF_PATH, help="Path to input PDF")
     args = parser.parse_args()
 
+    output_dir = Path("output")
     debug_dir = Path("debug") if args.debug else None
     doc = fitz.open(str(args.pdf))
 
     for page_idx, name, csv_name in PAGES:
         print(f"\nProcessing page {page_idx}: {name}")
+        prefix_name = csv_name.replace(".csv", "")
 
         # Step 1 — Render
         img = render_page(doc, page_idx)
@@ -363,16 +636,29 @@ def main():
         # Step 4 — Classify cells
         matrix = classify_cells(refined_crop, h_lines_adj, v_lines_adj)
 
-        # Step 5 — Export CSV
-        export_csv(matrix, csv_name)
-        print(f"  Saved: {csv_name}")
+        # Step 5 — Export to output/
+        csv_path = output_dir / csv_name
+        counts_path = output_dir / csv_name.replace(".csv", "_counts.csv")
+        output_dir.mkdir(exist_ok=True)
+        export_csv(matrix, csv_path)
+        export_counts_csv(matrix, counts_path)
+        _save_outputs(output_dir, prefix_name, img, matrix, h_lines_adj, v_lines_adj)
+        print(f"  Saved: {csv_path}, {counts_path}")
 
         # Step 6 — Summary
         print_summary(name, matrix)
 
+        # Step 7 — Sanity checks
+        allow_collar = (name == "DOS")
+        check_no_interior_holes(name, matrix, allow_collar=allow_collar)
+        if name in ("DOS", "MANCHES"):
+            check_vertical_symmetry(name, matrix)
+
         # Debug output
         if debug_dir:
-            _save_debug_page(debug_dir, name, img, bbox, crop, h_lines, v_lines, matrix)
+            _save_debug_page(debug_dir, prefix_name, name, img, bbox, crop,
+                             h_lines, v_lines, h_lines_adj, v_lines_adj,
+                             matrix, counts_path)
             print(f"  Debug images saved to {debug_dir}/")
 
     doc.close()

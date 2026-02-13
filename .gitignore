@@ -11,3 +11,6 @@ wheels/
 
 # Debug folder
 debug/
+
+# Output folder
+output/
